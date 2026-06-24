@@ -46,6 +46,47 @@ GET /api/v1/payments?storeId=<store-id>
 GET /api/v1/payments/{paymentId}
 ```
 
+### Redirect load balancer
+
+The app also contains a simple HTTP 302 redirect load balancer. Run one process as
+the balancer and two or more separate processes as payment-service instances,
+then send client traffic to `/lb/**` on the balancer:
+
+```
+GET /lb/api/v1/payments?storeId=store-london-01
+```
+
+The balancer responds with `302 Found` and a `Location` header pointing at the
+same path on the selected app instance.
+
+Design choices:
+
+| Question | Answer |
+|---|---|
+| How to get available services | Static configuration: `redirect-load-balancer.instances[0]=http://localhost:8081`, `redirect-load-balancer.instances[1]=http://localhost:8082`. The current configured list and health state are exposed at `GET /api/v1/load-balancer/instances`. |
+| How to do health checks | Every instance exposes `GET /api/v1/health`. The balancer periodically calls that path on each configured instance; any `2xx` response is healthy, anything else or a timeout is unhealthy. |
+| What algorithm to use | Round-robin over currently healthy instances. It is deterministic, fair enough for identical homework instances, and needs no shared state. |
+
+Note: this implementation uses `302 Found` because the homework asks for it.
+For production APIs that redirect non-GET requests, prefer a method-preserving
+redirect such as `307/308`, or use a proxying load balancer instead.
+
+Example local run:
+
+```bash
+# Terminal 1 — backend A
+SPRING_DOCKER_COMPOSE_ENABLED=false ./gradlew bootRun --args='--server.port=8081'
+
+# Terminal 2 — backend B
+SPRING_DOCKER_COMPOSE_ENABLED=false ./gradlew bootRun --args='--server.port=8082'
+
+# Terminal 3 — balancer
+SPRING_DOCKER_COMPOSE_ENABLED=false ./gradlew bootRun \
+  --args='--server.port=8080 --redirect-load-balancer.instances[0]=http://localhost:8081 --redirect-load-balancer.instances[1]=http://localhost:8082'
+
+curl -i 'http://localhost:8080/lb/api/v1/payments?storeId=store-london-01'
+```
+
 ### Payment CSV importer
 
 The importer accepts a notebook CSV export and sends each row to the Central System using the same idempotent Payments API.
