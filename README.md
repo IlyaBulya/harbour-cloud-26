@@ -12,6 +12,8 @@ The service exposes a small Payments API used by point-of-sale terminals in Star
 | Concept | Where it lives |
 |---|---|
 | **Idempotent writes** — a terminal can safely retry after a network timeout without creating a duplicate payment | `PaymentService` + `PaymentRepository` (keyed on `Store-Id` × `Idempotency-Key`) |
+| **Async bulk imports** — CSV upload returns a request id immediately; a background worker sends rows to the Central System | `PaymentImportController`, `PaymentImportService`, `PaymentImportProcessor` |
+| **Sharded relational storage** — import requests and payment rows are stored in PostgreSQL shards configured statically | `JdbcShardedPaymentImportRepository`, `compose.yaml` |
 | **Input validation** — structured `400 Bad Request` responses via Jakarta Bean Validation | `PaymentRequest`, `PaymentExceptionHandler` |
 | **Network fault injection** — Toxiproxy sits in front of the app so you can simulate latency, packet loss, and timeouts without changing a line of code | `compose.yaml`, `toxiproxy.json` |
 | **Transaction viewer UI** — a vanilla-JS single-page app served as a static resource | `src/main/resources/static/index.html` |
@@ -48,7 +50,10 @@ GET /api/v1/payments/{paymentId}
 
 ### Payment CSV importer
 
-The importer accepts a notebook CSV export and sends each row to the Central System using the same idempotent Payments API.
+The importer accepts a notebook CSV export, stores the import request and payment
+rows in sharded relational storage, returns a request id immediately, and then a
+background worker sends each row to the Central System using the same idempotent
+Payments API.
 
 ```
 POST /api/v1/payment-imports
@@ -65,15 +70,37 @@ store-london-01,sale-001,LATTE,3.50,EUR,card-123
 
 `idempotencyKey` is optional. When it is blank or omitted, the importer derives a stable key from the row number and content, so retrying the same file does not duplicate payments.
 
-The response is a summary:
+The upload response is `202 Accepted`:
 
 ```json
 {
+  "requestId": "5efdf8e3-3f54-4b51-a5b8-8c55c6bfe3af",
+  "status": "ACCEPTED",
+  "totalRows": 2
+}
+```
+
+Clients poll the request status with:
+
+```
+GET /api/v1/payment-imports/{requestId}
+```
+
+Status response:
+
+```json
+{
+  "requestId": "5efdf8e3-3f54-4b51-a5b8-8c55c6bfe3af",
+  "status": "DONE",
   "totalRows": 2,
+  "processedRows": 2,
   "created": 1,
   "replayed": 1,
   "failed": 0,
-  "failures": []
+  "failures": [],
+  "createdAt": "2026-06-24T00:00:00Z",
+  "updatedAt": "2026-06-24T00:00:01Z",
+  "lastError": null
 }
 ```
 
@@ -83,6 +110,21 @@ By default the importer sends requests to `http://localhost:9091` and retries tr
 payment-importer.central-system-base-url=http://central-system.example
 payment-importer.max-attempts=3
 ```
+
+Import storage uses a static shard list:
+
+```properties
+payment-importer.database.shards[0].url=jdbc:postgresql://localhost:5433/payments
+payment-importer.database.shards[0].username=payments
+payment-importer.database.shards[0].password=payments
+payment-importer.database.shards[1].url=jdbc:postgresql://localhost:5434/payments
+payment-importer.database.shards[1].username=payments
+payment-importer.database.shards[1].password=payments
+```
+
+The number of shards is the number of configured `shards[...]` entries. Request
+metadata is sharded by `requestId`; payment rows are sharded by `storeId`. There
+is intentionally no resharding logic.
 
 ### Coffee types
 `ESPRESSO` · `DOUBLE_ESPRESSO` · `AMERICANO` · `LATTE` · `CAPPUCCINO` · `FLAT_WHITE` · `MOCHA` · `CORTADO` · `MACCHIATO` · `COLD_BREW`
@@ -109,21 +151,25 @@ Spring Boot's Docker Compose integration starts Toxiproxy automatically when you
 ./gradlew bootRun
 ```
 
-The app is now reachable on two ports:
+The app and sidecars are now reachable on these ports:
 
 | Port | What's there |
 |---|---|
 | **8080** | Spring Boot directly |
 | **9091** | Toxiproxy proxy — use this to experience injected faults |
 | **8474** | Toxiproxy management API |
+| **5433** | PostgreSQL payment shard 0 |
+| **5434** | PostgreSQL payment shard 1 |
 
 Open the transaction viewer UI at **http://localhost:8080** (or **http://localhost:9091** to route through the proxy).
 
 ### 2. Import a CSV file
 
 ```bash
-curl -s -X POST http://localhost:8080/api/v1/payment-imports \
+curl -i -X POST http://localhost:8080/api/v1/payment-imports \
   -F file=@payments.csv
+
+curl -s http://localhost:8080/api/v1/payment-imports/<request-id>
 ```
 
 ### 3. Run tests
@@ -183,7 +229,7 @@ harbour-cloud-26/
 │   ├── main/
 │   │   ├── java/space/harbour/cloud/
 │   │   │   ├── CloudApplication.java          # Spring Boot entry point
-│   │   │   ├── importer/                      # CSV import endpoint, parser, Central System client
+│   │   │   ├── importer/                      # Async CSV import, sharded SQL storage, Central System client
 │   │   │   └── payments/
 │   │   │       ├── Payment.java               # Domain record
 │   │   │       ├── PaymentRequest.java        # Validated request body
@@ -200,7 +246,7 @@ harbour-cloud-26/
 │   └── test/
 │       └── java/space/harbour/cloud/payments/
 │           └── PaymentControllerTest.java
-├── compose.yaml          # Toxiproxy sidecar
+├── compose.yaml          # Toxiproxy sidecar + PostgreSQL shards
 ├── toxiproxy.json        # Proxy config: 9091 → localhost:8080
 ├── build.gradle.kts
 └── settings.gradle.kts
@@ -210,4 +256,4 @@ harbour-cloud-26/
 
 ## Course context
 
-This repository is the practical companion to the **Distributed Systems & Cloud** lecture series. The storage layer is intentionally in-memory (a `ConcurrentHashMap`) — later modules swap it for a real database, add messaging via Kafka, and deploy to AWS. Each change targets a single distributed-systems concept so students can study it in isolation.
+This repository is the practical companion to the **Distributed Systems & Cloud** lecture series. The single-payment API still uses an intentionally simple in-memory repository, while bulk import requests are now persisted in sharded relational storage. Later modules continue from here with messaging and deployment topics.
